@@ -1,0 +1,107 @@
+name: Render Nauru Short (8 parallel technical chunks)
+
+on:
+  workflow_dispatch:
+  push:
+    paths: ["nauru-video-01-project.zip", ".github/workflows/render.yml"]
+
+env:
+  PROJECT_ZIP: nauru-video-01-project.zip   # the ONLY file you commit to this repo (plus this workflow)
+  PROJECT_DIR: nauru-video-01               # folder created by extraction
+  CI: "true"
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract project ZIP
+        run: |
+          test -f "$PROJECT_ZIP" || { echo "::error::$PROJECT_ZIP not found at repo root"; exit 1; }
+          unzip -q "$PROJECT_ZIP"
+          test -d "$PROJECT_DIR" || { echo "::error::expected folder $PROJECT_DIR after extraction"; exit 1; }
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: System dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg python3-numpy fonts-liberation fonts-dejavu-core \
+            libnss3 libdbus-1-3 libatk1.0-0 libasound2t64 libxrandr2 libxkbcommon-x11-0 \
+            libxfixes3 libxcomposite1 libxdamage1 libgbm-dev libcups2 libatk-bridge2.0-0
+      - name: Install exact dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm install --save-exact --no-audit --no-fund && (npx tsc --noEmit || echo "::warning::TypeScript reported type errors (Remotion bundles without type-checking)")
+      - name: Pre-render validation
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: node scripts/validate.mjs && node scripts/chunks.mjs
+
+  render:
+    needs: validate
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        chunk: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract project ZIP
+        run: unzip -q "$PROJECT_ZIP" && test -d "$PROJECT_DIR"
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: System dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-liberation fonts-dejavu-core \
+            libnss3 libdbus-1-3 libatk1.0-0 libasound2t64 libxrandr2 libxkbcommon-x11-0 \
+            libxfixes3 libxcomposite1 libxdamage1 libgbm-dev libcups2 libatk-bridge2.0-0
+      - name: Install dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm install --save-exact --no-audit --no-fund
+      - name: Render chunk ${{ matrix.chunk }} (frame range + frame-count check inside script)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: node scripts/render-chunk.mjs ${{ matrix.chunk }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk }}
+          path: ${{ env.PROJECT_DIR }}/out/chunk_${{ matrix.chunk }}.mp4
+          if-no-files-found: error
+          retention-days: 7
+
+  merge:
+    needs: render   # skipped automatically if ANY chunk failed (default success() condition)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract project ZIP
+        run: unzip -q "$PROJECT_ZIP" && test -d "$PROJECT_DIR"
+      - name: System dependencies
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg python3-numpy
+      - uses: actions/download-artifact@v4
+        with: { pattern: chunk-*, path: chunks }
+      - name: Place chunks
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          mkdir -p out
+          for i in 1 2 3 4 5 6 7 8; do cp "../chunks/chunk-$i/chunk_$i.mp4" out/; done
+      - name: Merge video chunks (stream copy, frame-count verified)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: bash scripts/merge-chunks.sh
+      - name: Build original music/SFX bed
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: python3 scripts/build_audio.py
+      - name: Add original voiceover ONCE (ducked bed) and encode AAC 48 kHz
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: bash scripts/mux-final.sh
+      - name: Final quality control
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: bash scripts/qc.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: final-video-and-qc
+          path: |
+            ${{ env.PROJECT_DIR }}/out/Nauru_final.mp4
+            ${{ env.PROJECT_DIR }}/qc/
+          retention-days: 30
+          
